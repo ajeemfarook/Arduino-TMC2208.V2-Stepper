@@ -24,8 +24,8 @@
 // ║       Prefixes with # so the web parser ignores them.            ║
 // ║                                                                  ║
 // ║  SOFT LIMITS (override before #include):                         ║
-// ║    #define WS_SOFT_MIN_CM  25.0f    closest allowed (patient)   ║
-// ║    #define WS_SOFT_MAX_CM 130.0f    furthest allowed (home)     ║
+// ║    #define WS_SOFT_MIN_CM  36.0f    closest allowed (patient)   ║
+// ║    #define WS_SOFT_MAX_CM 131.0f    furthest allowed (home)     ║
 // ║                                                                  ║
 // ║  JOG INCREMENT (override before #include):                       ║
 // ║    #define WS_JOG_CM  0.1f                                       ║
@@ -45,10 +45,10 @@
 
 // ── Tunables ──────────────────────────────────────────────────────────
 #ifndef WS_SOFT_MIN_CM
-  #define WS_SOFT_MIN_CM  25.0f
+  #define WS_SOFT_MIN_CM  36.0f
 #endif
 #ifndef WS_SOFT_MAX_CM
-  #define WS_SOFT_MAX_CM 130.0f
+  #define WS_SOFT_MAX_CM 132.0f
 #endif
 #ifndef WS_JOG_CM
   #define WS_JOG_CM 0.1f
@@ -58,6 +58,7 @@
 // The compiler will error here — not at runtime — if any are missing.
 // These are the only functions WebSerial.h calls from Slider.ino.
 extern float    currentCM;      // main position variable (must be non-static)
+extern bool     calibrated;     // false until homing succeeds
 
 // NOTE: SPEED_JOG_US, STEPS_PER_CM, MAX_RAIL_CM, HOME_POSITION_CM are
 //       macros defined in calib.h, not variables. They are used directly
@@ -68,7 +69,6 @@ void moveToPreset(float targetCM, const char* label);
 void disableMotor();
 void enableMotor();
 void setDir(bool forward);
-void stepOnce(uint16_t halfUs);
 void clampPos();
 void updateDisplay(const char* msg, bool force);
 bool limitMinHit();
@@ -82,7 +82,8 @@ namespace _ws {
   // ── Primitives ────────────────────────────────────────────────────────
 
   static inline void _sendPos(float cm) {
-    Serial.print("POS:"); Serial.println(cm, 1);
+    if (!calibrated) { Serial.println(F("UNHOMED")); return; }  // position unknown
+    Serial.print("POS:"); Serial.println(cm, 2);
   }
 
   static inline void _warn(const char* msg) {
@@ -105,30 +106,12 @@ namespace _ws {
     return true;
   }
 
-  // ── Jog one fixed increment using Slider.ino motion primitives ───────
-  // forward=true → toward 0cm (patient)  forward=false → toward 130cm
-  static void _jogStep(bool forward) {
-    if (forward  && limitMinHit())  { _warn("Hardware min limit hit"); return; }
-    if (!forward && limitHomeHit()) { _warn("Hardware max limit hit"); return; }
-
-    enableMotor();
-    setDir(forward);
-
-    const int steps = max(1, (int)(WS_JOG_CM * STEPS_PER_CM + 0.5f));
-    for (int i = 0; i < steps; i++) {
-      if (forward ? limitMinHit() : limitHomeHit()) break;
-      stepOnce(SPEED_JOG_US);
-    }
-    currentCM += forward ? -WS_JOG_CM : WS_JOG_CM;
-    clampPos();
-    _sendPos(currentCM);
-  }
-
   // ── Trigger estop ─────────────────────────────────────────────────────
   static void _triggerEstop() {
     disableMotor();
     _eStop = true;
     Serial.println(F("ESTOP"));
+    PR_OUT(PR_EVT_ESTOP);
     updateDisplay("!! E-STOP !!", true);
     _sendPos(currentCM);
   }
@@ -169,30 +152,6 @@ namespace _ws {
       homeToZero();
       // homeToZero sets currentCM = HOME_POSITION_CM internally;
       // WS_POS in homeToZero() reports the final position.
-      return;
-    }
-
-    // ── JOG_FWD ───────────────────────────────────────────────────────────
-    if (cmd == F("JOG_FWD")) {
-      if (currentCM <= WS_SOFT_MIN_CM + 0.01f) {
-        Serial.print(F("WARN:At minimum "));
-        Serial.print((int)WS_SOFT_MIN_CM);
-        Serial.println(F("cm — cannot go closer"));
-        return;
-      }
-      _jogStep(true);
-      return;
-    }
-
-    // ── JOG_BWD ───────────────────────────────────────────────────────────
-    if (cmd == F("JOG_BWD")) {
-      if (currentCM >= WS_SOFT_MAX_CM - 0.01f) {
-        Serial.print(F("WARN:At maximum "));
-        Serial.print((int)WS_SOFT_MAX_CM);
-        Serial.println(F("cm — cannot go farther"));
-        return;
-      }
-      _jogStep(false);
       return;
     }
 

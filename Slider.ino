@@ -6,21 +6,24 @@
 // ║      (hardware reality was opposite of original assumption)      ║
 // ║  [2] homeToZero() direct DIR write corrected (LOW not HIGH)      ║
 // ║  [3] calibrateRail() replaces simple homing on startup:          ║
-// ║        Step 1 — drive FWD  to A5 (25cm),  back off              ║
-// ║        Step 2 — drive BWD  to A4 (140cm), back off              ║
+// ║        Step 1 — drive FWD  to A5 (36cm),  back off              ║
+// ║        Step 2 — drive BWD  to A4 (132cm), back off              ║
 // ║        Step 3 — measure actual rail length, warn if off          ║
 // ║        Step 4 — set currentCM = HOME_POSITION_CM                 ║
-// ║  [4] MIN_RAIL_CM (25cm) used instead of 0cm throughout          ║
-// ║  [5] All WebSerial integration preserved                         ║
+// ║  [4] Fixed physical coordinates: A5=36cm and A4=132cm          ║
+// ║  [5] Belt span is diagnostic only; it cannot change rail limits ║
+// ║  [6] Position is reported after the 0.5cm switch backoff        ║
+// ║  [7] All WebSerial integration preserved                         ║
 // ║                                                                  ║
 // ║  COORDINATE SYSTEM                                               ║
-// ║    A5 (LIMIT_MIN)  = 25 cm  ← forward/motor end                 ║
-// ║    A4 (LIMIT_HOME) = 140 cm ← backward/home end                 ║
+// ║    A5 (LIMIT_MIN)  = 36 cm  ← forward/motor end                 ║
+// ║    A4 (LIMIT_HOME) = 132 cm ← backward/home end                 ║
 // ║    DIR HIGH = forward  → toward A5   (position DECREASES)       ║
 // ║    DIR LOW  = backward → toward A4   (position INCREASES)       ║
 // ╚══════════════════════════════════════════════════════════════════╝
 
 #include <LiquidCrystal.h>
+#include <EEPROM.h>
 #include "calib.h"
 #include "config.h"
 
@@ -38,11 +41,29 @@ static const int BACKOFF_STEPS = (int)(BACKOFF_CM      * STEPS_PER_CM);
 static const int TAP_STEPS     = (int)(TAP_DISTANCE_CM * STEPS_PER_CM);
 
 // ── Runtime rail limits (extern declared in calib.h) ─────────────────
-//  Initialised to nominals — calibrateRail() overwrites with
-//  belt-measured values on every boot.
+//  Fixed to the manually measured physical coordinates.
+//  Belt measurement is diagnostic only and never changes these limits.
 float railMinCM  = NOMINAL_MIN_CM;
 float railMaxCM  = NOMINAL_MAX_CM;
 float railHomeCM = NOMINAL_MAX_CM;
+
+// ── Rail limits set from the web console (persisted in EEPROM) ─────────
+// The controller's Calibration panel sends "CAL <min>,<max>"; the values
+// are stored here and survive power cycles. Without stored values the
+// calib.h defaults apply.
+struct RailCal { uint16_t magic; float mn, mx; };
+static const uint16_t RAIL_CAL_MAGIC = 0xCA1B;
+static void loadRailCal() {
+  RailCal d;
+  EEPROM.get(0, d);
+  if (d.magic == RAIL_CAL_MAGIC && d.mn >= 10.0f && d.mx > d.mn + 5.0f && d.mx <= 250.0f) {
+    railMinCM = d.mn; railMaxCM = d.mx; railHomeCM = d.mx;
+  }
+}
+static void saveRailCal() {
+  RailCal d = { RAIL_CAL_MAGIC, railMinCM, railMaxCM };
+  EEPROM.put(0, d);
+}
 
 // ── State ────────────────────────────────────────────────────────────
 // NOT static — WebSerial.h needs extern linkage
@@ -53,7 +74,6 @@ static bool     motorEnabled    = false;
 // (which the web page fires on connect) to skip motion and just confirm
 // position. Cleared after that first call so subsequent HOME commands
 // work normally.
-static bool     freshFromCalib  = false;
 static uint32_t lastMoveTime    = 0;
 static uint32_t lastDisplayTime = 0;
 
@@ -69,8 +89,10 @@ static bool     lastFwdState    = false;
 static bool     lastBwdState    = false;
 static uint16_t rampCounter     = 0;
 
-// currentDir: false = DIR LOW  = backward = toward A4 (140cm, position increases)
-//             true  = DIR HIGH = forward  = toward A5 ( 25cm, position decreases)
+// Smooth physical-button jog state
+
+// currentDir: false = DIR LOW  = backward = toward A4 (132cm, position increases)
+//             true  = DIR HIGH = forward  = toward A5 ( 36cm, position decreases)
 static bool     currentDir      = false;
 
 // ════════════════════════════════════════════════════════════════════
@@ -78,6 +100,9 @@ static bool     currentDir      = false;
 // ════════════════════════════════════════════════════════════════════
 inline bool limitMinHit()  { return digitalRead(LIMIT_MIN)  == LOW; }
 inline bool limitHomeHit() { return digitalRead(LIMIT_HOME) == LOW; }
+
+#include "motion.h"
+#include "tmc.h"
 
 // ════════════════════════════════════════════════════════════════════
 // ── Motor enable / disable ───────────────────────────────────────────
@@ -123,26 +148,9 @@ void setDir(bool forward) {
 // ════════════════════════════════════════════════════════════════════
 // ── Soft-start ramp ──────────────────────────────────────────────────
 // ════════════════════════════════════════════════════════════════════
-inline uint16_t rampedUs(uint16_t targetUs) {
-  if (targetUs >= RAMP_START_US || rampCounter >= RAMP_STEPS)
-    return targetUs;
-  uint32_t us = RAMP_START_US -
-                ((uint32_t)(RAMP_START_US - targetUs) * rampCounter) / RAMP_STEPS;
-  rampCounter++;
-  return (uint16_t)us;
-}
-
 // ════════════════════════════════════════════════════════════════════
 // ── Step pulse ───────────────────────────────────────────────────────
 // ════════════════════════════════════════════════════════════════════
-inline void stepOnce(uint16_t halfUs) {
-  uint16_t us = rampedUs(halfUs);
-  digitalWrite(STEP_PIN, HIGH);
-  delayMicroseconds(us);
-  digitalWrite(STEP_PIN, LOW);
-  delayMicroseconds(us);
-}
-
 // ════════════════════════════════════════════════════════════════════
 // ── Position clamp  (uses MIN_RAIL_CM, not 0) ────────────────────────
 // ════════════════════════════════════════════════════════════════════
@@ -199,9 +207,8 @@ static bool checkEstopSerial() {
     String cmd = Serial.readStringUntil('\n');
     cmd.trim();
     if (cmd == "ESTOP") {
-      disableMotor();
-      WS_POS(currentCM);
-      updateDisplay("!! E-STOP !!", true);
+      motionStop();
+      _ws::_triggerEstop();
       return true;
     }
   }
@@ -209,241 +216,229 @@ static bool checkEstopSerial() {
 }
 
 // ════════════════════════════════════════════════════════════════════
-// ── STARTUP CALIBRATION (two-switch sweep) ───────────────────────────
-//
-//  Called ONCE from setup().
-//
-//  Step 1 — Drive FORWARD to A5 (motor/min end, 25cm)
-//             Confirms limit switch works and sets reference.
-//  Step 2 — Back off A5 switch
-//  Step 3 — Drive BACKWARD to A4 (home/max end, 140cm)
-//             Counts steps from A5 backoff position to A4 trigger.
-//  Step 4 — Back off A4 switch
-//  Step 5 — Measure actual rail length, print to Serial
-//           (warns if > CAL_TOLERANCE_CM away from expected)
-//  Step 6 — Set currentCM = HOME_POSITION_CM (140cm)
+// ── Smooth motion: constant acceleration and braking ─────────────────
+//  Speeds in microsteps/s (400 = 1 cm/s). Longer RAMP_LEN = softer.
 // ════════════════════════════════════════════════════════════════════
-void calibrateRail() {
-  WS_DBG("CAL: start");
-  enableMotor();
+#define JOG_DEBOUNCE_MS   20
+#define TAP_MAX_MS       250   // shorter press = one 5 mm tap
 
-  // ── Step 1: find A5 (forward / motor end) ───────────────────────
-  lcd.clear();
-  lcd.setCursor(0, 0); lcd.print("Cal: find A5");
-  lcd.setCursor(0, 1); lcd.print("-> motor end...");
-  WS_DBG("CAL: driving forward to A5");
-
-  // Drive forward (DIR HIGH) toward A5
-  digitalWrite(DIR_PIN, HIGH);          // forward = DIR HIGH on this board
-  delayMicroseconds(2000);
-  currentDir  = true;
-  rampCounter = 0;
-
-  while (!limitMinHit()) {
-    stepOnce(SPEED_CAL_US);
-    if (checkEstopSerial()) return;
-  }
-  WS_DBG("CAL: A5 hit (motor end, 28.7cm)");
-  lcd.setCursor(0, 1); lcd.print("A5 hit!         ");
-  delay(300);
-
-  // ── Step 2: back off A5 ─────────────────────────────────────────
-  WS_DBG("CAL: backoff from A5");
-  setDir(false);   // backward (DIR LOW)
-  rampCounter = 0;
-  for (int i = 0; i < BACKOFF_STEPS; i++) {
-    stepOnce(SPEED_CAL_US);
-    if (checkEstopSerial()) return;
-    if (limitHomeHit()) { WS_DBG("CAL: A4 hit during A5 backoff!"); break; }
-  }
-
-  // ── Step 3: drive backward to A4, counting steps ────────────────
-  lcd.setCursor(0, 0); lcd.print("Cal: find A4");
-  lcd.setCursor(0, 1); lcd.print("-> home end... ");
-  WS_DBG("CAL: driving backward to A4 (counting steps)");
-
-  setDir(false);   // backward (DIR LOW)
-  rampCounter = 0;
-  long calSteps  = 0;
-  bool a4Found   = false;
-
-  while (calSteps < CAL_MAX_STEPS) {
-    stepOnce(SPEED_CAL_US);
-    calSteps++;
-    if (checkEstopSerial()) return;
-    if (limitHomeHit()) { a4Found = true; break; }
-  }
-
-  if (!a4Found) {
-    // Safety: A4 never triggered — fall back to nominal limits
-    Serial.println("#CAL: ERROR — A4 not found within max steps! Using nominal limits.");
-    lcd.setCursor(0, 0); lcd.print("CAL ERROR!      ");
-    lcd.setCursor(0, 1); lcd.print("A4 not found!   ");
-    railMinCM  = NOMINAL_MIN_CM;
-    railMaxCM  = NOMINAL_MAX_CM;
-    railHomeCM = NOMINAL_MAX_CM;
-    currentCM  = railHomeCM;
-    lastMoveTime = millis();
-    WS_POS(currentCM);
-    delay(2000);
-    updateDisplay("NOMINAL limits!", true);
-    return;
-  }
-
-  WS_DBG("CAL: A4 hit (home end)");
-  lcd.setCursor(0, 1); lcd.print("A4 hit!         ");
-  delay(300);
-
-  // ── Step 4: back off A4 ─────────────────────────────────────────
-  WS_DBG("CAL: backoff from A4");
-  setDir(true);   // forward
-  rampCounter = 0;
-  for (int i = 0; i < BACKOFF_STEPS; i++) {
-    stepOnce(SPEED_CAL_US);
-    if (checkEstopSerial()) return;
-    if (limitMinHit()) { WS_DBG("CAL: A5 hit during A4 backoff!"); break; }
-  }
-
-  // ── Step 5: compute belt-measured rail limits ────────────────────
-  //
-  //  calSteps = steps driven from A5-backoff-point to A4 trigger.
-  //  Subtract BACKOFF_STEPS (the A5 backoff) to get true A5→A4 span.
-  //
-  //  span_cm   = (calSteps - BACKOFF_STEPS) / STEPS_PER_CM
-  //  railMinCM = NOMINAL_MIN_CM + MIN_SWITCH_OFFSET_CM  (A5 = fixed ref)
-  //  railMaxCM = railMinCM + span_cm                    (A4 derived)
-  //  railHomeCM= railMaxCM
-  // ────────────────────────────────────────────────────────────────
-  float spanCM   = (float)(calSteps - BACKOFF_STEPS) / STEPS_PER_CM;
-  float errorCM  = fabsf(spanCM - NOMINAL_SPAN_CM);
-
-  railMinCM  = NOMINAL_MIN_CM + MIN_SWITCH_OFFSET_CM;
-  railMaxCM  = railMinCM + spanCM;
-  railHomeCM = railMaxCM;
-
-  Serial.print("#CAL: belt-measured span = "); Serial.print(spanCM, 2);
-  Serial.print(" cm  |  railMin = ");          Serial.print(railMinCM, 1);
-  Serial.print(" cm  railMax = ");             Serial.print(railMaxCM, 1);
-  Serial.print(" cm  |  error vs nominal = "); Serial.print(errorCM, 2);
-  Serial.println(" cm");
-
-  if (errorCM > CAL_TOLERANCE_CM) {
-    Serial.print("#CAL: WARNING — span differs from nominal by ");
-    Serial.print(errorCM, 2);
-    Serial.println(" cm. Measured value is still used.");
-    lcd.setCursor(0, 0); lcd.print("CAL WARN        ");
-    lcd.setCursor(0, 1);
-    lcd.print(spanCM, 1); lcd.print("cm span  ");
-    delay(2000);
-  } else {
-    lcd.setCursor(0, 0); lcd.print("Cal OK          ");
-    lcd.setCursor(0, 1);
-    lcd.print(spanCM, 1); lcd.print("cm span  ");
-    delay(800);
-  }
-
-  // ── Step 6: set position to measured home ───────────────────────
-  currentCM    = railHomeCM;
-  lastMoveTime = millis();
-  WS_POS(currentCM);
-
-  Serial.print("#CAL: done — currentCM = "); Serial.print(currentCM, 1); Serial.println(" cm");
-  freshFromCalib = true;   // skip next homeToZero() motion (web connect HOME)
-  updateDisplay("Homed!", true);
-  delay(400);
+// Runs one move while the main loop watches inputs and updates the screen.
+// holdPin >= 0: brake when released. abortable: LCD RIGHT brakes.
+// Returns true if RIGHT aborted the move.
+static float userCmS = 0;       // "SPEED <cm/s>" from the panel; 0 = calib.h defaults
+static void setSpeed(const String &line) {
+  float v = line.substring(6).toFloat();
+  if (v >= 0.2f && v <= 4.0f) userCmS = v;
 }
+static float travelSteps() { return userCmS > 0 ? userCmS * STEPS_PER_CM : V_TRAVEL; }
+static float jogSteps()    { return userCmS > 0 ? userCmS * STEPS_PER_CM : V_JOG; }
 
-// ════════════════════════════════════════════════════════════════════
-// ── HOMING (RIGHT button — fast single-switch re-home to A4) ─────────
-// ════════════════════════════════════════════════════════════════════
-void homeToZero() {
-  // If calibrateRail() just ran (e.g. web page auto-sends HOME on connect),
-  // skip motion — we are already at the correct home position.
-  if (freshFromCalib) {
-    freshFromCalib = false;
-    WS_DBG("HOME: skipped — already homed by calibrateRail()");
-    WS_POS(currentCM);
-    updateDisplay("Ready", true);
-    return;
-  }
-
-  WS_DBG("HOME: start");
-
-  enableMotor();
-  updateDisplay("Homing...", true);
-
-  // Phase 1: drive BACKWARD (DIR LOW) toward A4 (140cm)
-  // *** BUG FIX: was HIGH, corrected to LOW for this board ***
-  digitalWrite(DIR_PIN, LOW);          // backward = DIR LOW on this board
-  delayMicroseconds(2000);
-  currentDir  = false;                 // false = backward
-  rampCounter = 0;
-
-  while (!limitHomeHit()) {
-    if (checkEstopSerial()) return;
-    stepOnce(SPEED_HOME_US);
-  }
-  WS_DBG("HOME: A4 triggered");
-
-  // Phase 2: back off FORWARD (DIR HIGH) to release A4 switch
-  setDir(true);   // forward = DIR HIGH
-  for (int i = 0; i < BACKOFF_STEPS; i++) {
-    stepOnce(SPEED_HOME_US);
-    if (checkEstopSerial()) return;
-    if (limitMinHit()) { WS_DBG("HOME: A5 safety hit during backoff"); break; }
-  }
-
-  currentCM    = HOME_POSITION_CM;
-  lastMoveTime = millis();
-  WS_POS(currentCM);
-  updateDisplay("Homed!", true);
-  WS_DBG("HOME: done — 140.0cm");
-  delay(600);
-}
-
-// ════════════════════════════════════════════════════════════════════
-// ── goHome — smooth approach then switch-lock ────────────────────────
-// ════════════════════════════════════════════════════════════════════
-void goHome() {
-  if (fabsf(currentCM - HOME_POSITION_CM) > HOME_NEAR_CM) {
-    moveToPreset(HOME_POSITION_CM, "Home");
-  }
-  homeToZero();
-  updateDisplay("Ready", true);
-}
-
-// ════════════════════════════════════════════════════════════════════
-// ── Tap move (nudge after jog release) ───────────────────────────────
-// ════════════════════════════════════════════════════════════════════
-void doTapMove(bool forward) {
-  // Guard: already at limit?
-  if (forward  && (currentCM <= MIN_RAIL_CM + TAP_DISTANCE_CM - 0.01f || limitMinHit())) {
-    updateDisplay("Min limit!", true); delay(400); updateDisplay("Ready", true); return;
-  }
-  if (!forward && (currentCM >= MAX_RAIL_CM - TAP_DISTANCE_CM + 0.01f || limitHomeHit())) {
-    updateDisplay("Max limit!", true); delay(400); updateDisplay("Ready", true); return;
-  }
+static bool smoothMove(bool forward, long limit, float vmax, int holdPin, bool abortable) {
+  const float start = currentCM, sign = forward ? -1.0f : 1.0f;
+  uint32_t lastRpt = millis(), releasedAt = 0;
+  bool aborted = false;
 
   enableMotor();
   setDir(forward);
+  Serial.println(F("STATE:MOVING"));
+  PR_OUT(PR_EVT_MOVE_START);
+  motionStart(forward, limit, vmax);
 
-  long taken = 0;
-  for (; taken < TAP_STEPS; taken++) {
-    if (forward ? limitMinHit() : limitHomeHit()) break;
-    if (checkEstopSerial()) {
-      currentCM += (forward ? -1.0f : 1.0f) * ((float)taken / STEPS_PER_CM);
+  while (mBusy) {
+    if (checkEstopSerial()) break;
+    if (holdPin >= 0) {
+      if (digitalRead(holdPin) == LOW) releasedAt = 0;
+      else if (!releasedAt) releasedAt = millis() | 1;
+      else if (millis() - releasedAt >= JOG_DEBOUNCE_MS) motionBrake();
+    }
+    if (abortable && !aborted && readLcdButton() == 0) { aborted = true; motionBrake(); }
+    lastMoveTime = millis();
+    if (millis() - lastRpt >= 100) {
+      currentCM = start + sign * motionTaken() / STEPS_PER_CM;
       clampPos();
       WS_POS(currentCM);
-      return;
+      updateDisplay("Moving...");       // safe: the timer keeps stepping
+      lastRpt = millis();
     }
-    stepOnce(SPEED_TAP_US);
-    lastMoveTime = millis();
   }
 
-  currentCM += (forward ? -1.0f : 1.0f) * ((float)taken / STEPS_PER_CM);
+  currentCM = start + sign * motionTaken() / STEPS_PER_CM;
   clampPos();
   WS_POS(currentCM);
+  Serial.println(F("STATE:IDLE"));
+  PR_OUT(PR_EVT_MOVE_END);
+  return aborted;
+}
+
+static void handleJogButton(bool forward) {
+  const int pin = forward ? BTN_FORWARD : BTN_BACKWARD;
+  delay(JOG_DEBOUNCE_MS);
+  if (digitalRead(pin) != LOW) return;               // contact noise
+
+  long room = (long)((forward ? currentCM - MIN_RAIL_CM
+                              : MAX_RAIL_CM - currentCM) * STEPS_PER_CM);
+  if (room < 1) {
+    updateDisplay(forward ? "Min limit!" : "Max limit!", true);
+  } else {
+    uint32_t t0 = millis();
+    while (digitalRead(pin) == LOW && millis() - t0 < TAP_MAX_MS) {
+      if (checkEstopSerial()) return;
+    }
+    enableMotor();
+    updateDisplay(forward ? "Jog Fwd" : "Jog Bwd", true);
+    if (digitalRead(pin) == LOW) smoothMove(forward, room, jogSteps(), pin, false);
+    else smoothMove(forward, room < TAP_STEPS ? room : TAP_STEPS, V_TAP, -1, false);
+    updateDisplay("Ready", true);
+  }
+  while (digitalRead(pin) == LOW) {                  // wait for release
+    if (checkEstopSerial()) return;
+  }
+}
+
+// ════════════════════════════════════════════════════════════════════
+// ── HOMING: the only calibration. Seeks A4 (132 cm), backs off. ──────
+//  Runs on: LCD RIGHT, web HOME, or the first web command after boot.
+// ════════════════════════════════════════════════════════════════════
+#define V_HOME (HOME_SPEED_CM_S * STEPS_PER_CM)
+
+bool calibrated = false;
+
+static bool runUntilDone(bool forward, long limit, float v) {
+  setDir(forward);
+  motionStart(forward, limit, v);
+  while (mBusy) {
+    if (checkEstopSerial()) return false;
+    lastMoveTime = millis();
+  }
+  return true;
+}
+
+static void runHoming() {
+  calibrated = false;
+  enableMotor();
+  updateDisplay("Homing...", true);
+
+  if (!runUntilDone(false, CAL_MAX_STEPS, V_HOME)) return;
+  if (!limitHomeHit()) {
+    Serial.println(F("WARN:Homing failed, A4 not found"));
+    updateDisplay("A4 not found!", true);
+    return;
+  }
+  delay(200);
+  if (!runUntilDone(true, (long)(PULLOFF_CM * STEPS_PER_CM), V_TAP)) return;
+  delay(200);
+  if (!runUntilDone(false, (long)(2 * STEPS_PER_CM), TOUCH_SPEED_CM_S * STEPS_PER_CM)) return;   // slow touch
+  if (!limitHomeHit()) {
+    Serial.println(F("WARN:Homing failed on second touch"));
+    updateDisplay("Home failed!", true);
+    return;
+  }
+  delay(200);
+  if (!runUntilDone(true, BACKOFF_STEPS, V_TAP)) return;
+  if (limitHomeHit()) {
+    Serial.println(F("WARN:Homing failed, A4 still pressed"));
+    updateDisplay("A4 stuck!", true);
+    return;
+  }
+
+  currentCM  = HOME_POSITION_CM - BACKOFF_CM;
+  calibrated = true;
+  WS_POS(currentCM);
   updateDisplay("Ready", true);
+}
+
+void homeToZero() {
+  if (WS_ESTOP_ACTIVE) return;
+  Serial.println(F("STATE:MOVING"));
+  PR_OUT(PR_EVT_MOVE_START);
+  runHoming();
+  Serial.println(F("STATE:IDLE"));
+  PR_OUT(PR_EVT_MOVE_END);
+}
+
+// Web jog: one continuous move while JOG commands keep arriving
+#define JOG_KEEPALIVE_MS 500
+#define MIN_JOG_STEPS     40L     // a single click moves 1 mm
+
+static void webJog(bool forward) {
+  long room = (long)((forward ? currentCM - MIN_RAIL_CM
+                              : MAX_RAIL_CM - currentCM) * STEPS_PER_CM);
+  if (room < 1) { Serial.println(F("WARN:At rail limit")); return; }
+  const float start = currentCM, sign = forward ? -1.0f : 1.0f;
+  uint32_t lastCmd = millis(), lastRpt = millis();
+  bool braking = false;
+
+  enableMotor();
+  setDir(forward);
+  Serial.println(F("STATE:MOVING"));
+  PR_OUT(PR_EVT_MOVE_START);
+  motionStart(forward, room, jogSteps());
+
+  while (mBusy) {
+    bool brake = millis() - lastCmd > JOG_KEEPALIVE_MS;   // link lost
+    if (Serial.available()) {
+      String in = Serial.readStringUntil('\n');
+      in.trim();
+      if (in == F("ESTOP")) { motionStop(); _ws::_triggerEstop(); break; }
+      if (in == (forward ? F("JOG_FWD") : F("JOG_BWD"))) lastCmd = millis();
+      else if (in.startsWith(F("SPEED "))) setSpeed(in);   // does not stop the jog
+      else if (in.length()) brake = true;                 // JOG_STOP etc.
+    }
+    if (brake && !braking) {
+      braking = true;
+      noInterrupts();
+      long stopAt = mTaken + mRamp;
+      if (stopAt < MIN_JOG_STEPS) stopAt = MIN_JOG_STEPS;
+      if (stopAt < mLimit) mLimit = stopAt;
+      interrupts();
+    }
+    lastMoveTime = millis();
+    if (millis() - lastRpt >= 100) {
+      WS_POS(start + sign * motionTaken() / STEPS_PER_CM);
+      lastRpt = millis();
+    }
+  }
+  currentCM = start + sign * motionTaken() / STEPS_PER_CM;
+  clampPos();
+  WS_POS(currentCM);
+  Serial.println(F("STATE:IDLE"));
+  PR_OUT(PR_EVT_MOVE_END);
+}
+
+// Until homed, any web command except Stop just starts homing
+static void serialTick() {
+  if (!Serial.available()) return;
+  String line = Serial.readStringUntil('\n');
+  line.trim();
+  if (line.length() == 0) return;
+  if (line.startsWith(F("SPEED "))) { setSpeed(line); return; }
+  if (line.startsWith(F("EVENT "))) {          // PowerRef trigger passthrough: EVENT 07 → s07
+    Serial.print(F("s")); Serial.println(line.substring(6));
+    return;
+  }
+  if (line.startsWith(F("CAL "))) {            // rail limits from the console → EEPROM
+    int c = line.indexOf(',');
+    float mn = c > 4 ? line.substring(4, c).toFloat() : 0.0f;
+    float mx = c > 4 ? line.substring(c + 1).toFloat() : 0.0f;
+    if (mn >= 10.0f && mx > mn + 5.0f && mx <= 250.0f) {
+      railMinCM = mn; railMaxCM = mx; railHomeCM = mx;
+      saveRailCal();
+      Serial.print(F("CFG:")); Serial.print(railMinCM, 1);
+      Serial.print(',');       Serial.println(railMaxCM, 1);
+    } else {
+      Serial.println(F("WARN:Bad CAL values (need: CAL min,max)"));
+    }
+    return;
+  }
+  if (line == F("STATUS")) {              // the rail limits live here
+    Serial.print(F("CFG:")); Serial.print(MIN_RAIL_CM, 1);
+    Serial.print(',');       Serial.println(MAX_RAIL_CM, 1);
+  }
+  if (calibrated && !WS_ESTOP_ACTIVE && (line == F("JOG_FWD") || line == F("JOG_BWD")))
+    webJog(line == F("JOG_FWD"));
+  else if (calibrated || line.startsWith("ESTOP")) _ws::dispatch(line);
+  else if (WS_ESTOP_ACTIVE) Serial.println(F("WARN:Clear the stop before homing"));
+  else homeToZero();
 }
 
 // ════════════════════════════════════════════════════════════════════
@@ -470,60 +465,17 @@ void moveToPreset(float targetCM, const char* label) {
 
   bool  forward = (targetCM < currentCM);
   long  total   = (long)(fabsf(targetCM - currentCM) * STEPS_PER_CM + 0.5f);
-  float startCM = currentCM;
 
   lastFwdState = false;
   lastBwdState = false;
 
-  enableMotor();
-  setDir(forward);
-
-  long     taken   = 0;
-  uint32_t lastRpt = 0;
-
-  for (; taken < total; taken++) {
-    if (forward ? limitMinHit() : limitHomeHit()) {
-      WS_DBG("PRESET: hard limit hit");
-      break;
-    }
-    if (readLcdButton() == 0) {          // RIGHT = abort
-      WS_DBG("PRESET: ABORTED");
-      updateDisplay("Aborted!", true);
-      delay(400);
-      currentCM = startCM + (forward ? -1.0f : 1.0f) * ((float)taken / STEPS_PER_CM);
-      clampPos();
-      WS_POS(currentCM);
-      lastFwdState = false;
-      lastBwdState = false;
-      homeToZero();
-      updateDisplay("Ready", true);
-      lastRightState = true;
-      btnFired       = true;
-      return;
-    }
-    if (checkEstopSerial()) {
-      currentCM = startCM + (forward ? -1.0f : 1.0f) * ((float)taken / STEPS_PER_CM);
-      clampPos();
-      WS_POS(currentCM);
-      return;
-    }
-
-    stepOnce(SPEED_TRAVEL_US);
-    lastMoveTime = millis();
-
-    // Intermediate position broadcast every 150ms
-    if (millis() - lastRpt >= 150) {
-      float mid = startCM + (forward ? -1.0f : 1.0f) * ((float)(taken + 1) / STEPS_PER_CM);
-      if (mid < MIN_RAIL_CM) mid = MIN_RAIL_CM;
-      if (mid > MAX_RAIL_CM) mid = MAX_RAIL_CM;
-      WS_POS(mid);
-      lastRpt = millis();
-    }
+  if (smoothMove(forward, total, travelSteps(), -1, true)) {   // RIGHT = abort
+    WS_DBG("PRESET: ABORTED");
+    updateDisplay("Stopped", true);
+    delay(400);
+    lastRightState = true;
+    btnFired       = true;
   }
-
-  currentCM = startCM + (forward ? -1.0f : 1.0f) * ((float)taken / STEPS_PER_CM);
-  clampPos();
-  WS_POS(currentCM);
   updateDisplay("Ready", true);
 }
 
@@ -532,6 +484,7 @@ void moveToPreset(float targetCM, const char* label) {
 // ════════════════════════════════════════════════════════════════════
 void setup() {
   Serial.begin(115200);
+  loadRailCal();     // limits from the web console, if stored
 
   lcd.begin(16, 2);
   lcd.clear();
@@ -546,6 +499,7 @@ void setup() {
   pinMode(BTN_BACKWARD, INPUT_PULLUP);
   pinMode(LIMIT_MIN,    INPUT_PULLUP);
   pinMode(LIMIT_HOME,   INPUT_PULLUP);
+  pinMode(BTN_MATCH,    INPUT_PULLUP);   // optional participant confirm button
 
   // Motor OFF, direction set backward (toward A4 = DIR LOW on this board)
   digitalWrite(EN_PIN,   HIGH);
@@ -554,41 +508,32 @@ void setup() {
   motorEnabled = false;
   currentDir   = false;
 
-  // ── Wait for Serial connection before doing anything ─────────────
-  //  Carriage will NOT move until you open Serial monitor or the
-  //  web page connects. LCD counts up seconds while waiting.
-  //  Blink the LCD so it's obvious the board is alive but idle.
-  {
-    uint32_t blinkTime = millis();
-    uint8_t  dots      = 0;
-    while (!Serial) {
-      if (millis() - blinkTime >= 500) {
-        blinkTime = millis();
-        lcd.setCursor(0, 1);
-        lcd.print("Waiting serial");
-        for (uint8_t i = 0; i < dots; i++) lcd.print(".");
-        lcd.print("  ");
-        dots = (dots + 1) % 4;
-      }
-    }
-  }
-
+  lcd.clear();
+  lcd.print("RIGHT = home");
   lcd.setCursor(0, 1);
-  lcd.print("Calibrating...  ");
-  delay(300);
-
-  // ── Full two-switch calibration (only runs once, after connect) ───
-  calibrateRail();
-
-  updateDisplay("Ready", true);
-  WS_INIT(currentCM);   // sends READY + POS to web controller
+  lcd.print("or connect web");
+  tmcSetup();
+  Serial.println(F("#BOOT"));
 }
 
 // ════════════════════════════════════════════════════════════════════
 // ── Loop ─────────────────────────────────────────────────────────────
 // ════════════════════════════════════════════════════════════════════
 void loop() {
-  WS_TICK(currentCM);
+  serialTick();
+
+  // ── Optional participant confirm button (config.h: BTN_MATCH) ───────
+  // Reports BTN:MATCH on a rising press. Only seen while the rail is at
+  // rest — the move routines block loop() while the motor runs.
+  static bool     lastMatchBtn   = false;
+  static uint32_t matchLockUntil = 0;
+  const bool      matchNow       = (digitalRead(BTN_MATCH) == LOW);
+  if (matchNow && !lastMatchBtn && millis() >= matchLockUntil) {
+    Serial.println(F("BTN:MATCH"));
+    PR_OUT(PR_EVT_MATCH);
+    matchLockUntil = millis() + 100;    // bounce guard
+  }
+  lastMatchBtn = matchNow;
 
   // ── Auto-disable after idle ──────────────────────────────────────
   if (motorEnabled && (millis() - lastMoveTime >= IDLE_TIMEOUT_MS)) {
@@ -621,14 +566,13 @@ void loop() {
   bool rightNow = (debouncedBtn == 0 && btnPressed);
   if (rightNow) {
     debouncedBtn = -1;
-    WS_DBG("LCD: RIGHT -> goHome()");
-    goHome();
+    homeToZero();
     lastFwdState = (digitalRead(BTN_FORWARD)  == LOW);
     lastBwdState = (digitalRead(BTN_BACKWARD) == LOW);
   }
 
   // ── Preset buttons ───────────────────────────────────────────────
-  if (!WS_ESTOP_ACTIVE && btnPressed && debouncedBtn > 0) {
+  if (calibrated && !WS_ESTOP_ACTIVE && btnPressed && debouncedBtn > 0) {
     int firedBtn = debouncedBtn;
     debouncedBtn = -1;
     switch (firedBtn) {
@@ -646,41 +590,8 @@ void loop() {
     btnFired      = true;
   }
 
-  // ── Jog + tap-on-release (blocked during estop) ──────────────────
-  if (!WS_ESTOP_ACTIVE) {
-
-    // Forward jog — toward A5 (position decreases, stays above MIN_RAIL_CM)
-    if (fwd && !bwd && !limitMinHit() && currentCM > MIN_RAIL_CM + 0.05f) {
-      enableMotor();
-      setDir(true);
-      stepOnce(SPEED_JOG_US);
-      currentCM -= 1.0f / STEPS_PER_CM;
-      clampPos();
-      updateDisplay("Jog Fwd ->25cm");
-      lastFwdState = true;
-      lastBwdState = false;
-      return;
-    }
-
-    // Backward jog — toward A4 (position increases, stays below MAX_RAIL_CM)
-    if (bwd && !fwd && !limitHomeHit() && currentCM < MAX_RAIL_CM - 0.05f) {
-      enableMotor();
-      setDir(false);
-      stepOnce(SPEED_JOG_US);
-      currentCM += 1.0f / STEPS_PER_CM;
-      clampPos();
-      updateDisplay("Jog Bwd ->140cm");
-      lastFwdState = false;
-      lastBwdState = true;
-      return;
-    }
-
-    if (!fwd && lastFwdState && !bwd) doTapMove(true);
-    if (!bwd && lastBwdState && !fwd) doTapMove(false);
-  }
-
-  lastFwdState = fwd;
-  lastBwdState = bwd;
+  // ── Physical jog buttons: tap = 5 mm, hold = smooth jog ───────────
+  if (calibrated && !WS_ESTOP_ACTIVE && fwd != bwd) handleJogButton(fwd);
 
   delay(5);
 }
